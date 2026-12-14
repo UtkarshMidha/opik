@@ -7,11 +7,13 @@ import com.comet.opik.api.Trace;
 import com.comet.opik.api.error.EntityAlreadyExistsException;
 import com.comet.opik.domain.mapping.OpenTelemetryMappingRuleFactory;
 import com.comet.opik.domain.mapping.otel.GeneralMappingRules;
+import com.comet.opik.domain.threads.TraceThreadService;
 import com.comet.opik.infrastructure.JacksonConfig;
 import com.comet.opik.infrastructure.OpenTelemetryConfig;
 import com.comet.opik.infrastructure.auth.RequestContext;
 import com.comet.opik.utils.Offload;
 import com.comet.opik.utils.WorkspaceUtils;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.google.inject.ImplementedBy;
 import com.google.protobuf.ByteString;
 import io.opentelemetry.api.GlobalOpenTelemetry;
@@ -78,6 +80,7 @@ class OpenTelemetryServiceImpl implements OpenTelemetryService {
     private final @NonNull TraceService traceService;
     private final @NonNull SpanService spanService;
     private final @NonNull ProjectService projectService;
+    private final @NonNull TraceThreadService traceThreadService;
     private final @NonNull RedissonReactiveClient redisson;
     private final @NonNull OpenTelemetryConfig config;
     private final @NonNull JacksonConfig jacksonConfig;
@@ -88,12 +91,14 @@ class OpenTelemetryServiceImpl implements OpenTelemetryService {
             @NonNull TraceService traceService,
             @NonNull SpanService spanService,
             @NonNull ProjectService projectService,
+            @NonNull TraceThreadService traceThreadService,
             @NonNull RedissonReactiveClient redisson) {
         this.config = config;
         this.jacksonConfig = jacksonConfig;
         this.traceService = traceService;
         this.spanService = spanService;
         this.projectService = projectService;
+        this.traceThreadService = traceThreadService;
         this.redisson = redisson;
     }
 
@@ -371,7 +376,7 @@ class OpenTelemetryServiceImpl implements OpenTelemetryService {
             // whose spans all join an existing Opik trace: span ids derive from the mapped trace id, so the mapping
             // keeps a parent and a child exported in different requests on the same ids.
             return otelToOpikTraceIdMapper(otelTracesAndMinTimestamp, project.id(), workspaceId)
-                    .flatMap(traceIds -> doStoreSpans(otelSpans, links, traceIds, project.name(), integrationName));
+                    .flatMap(traceIds -> doStoreSpans(otelSpans, links, traceIds, project, integrationName));
         });
     }
 
@@ -384,7 +389,8 @@ class OpenTelemetryServiceImpl implements OpenTelemetryService {
     }
 
     private Mono<Long> doStoreSpans(List<ParsedOtelSpan> otelSpans, OpenTelemetrySpanLinker links,
-            Map<String, UUID> traceIdMapper, String projectName, String integrationName) {
+            Map<String, UUID> traceIdMapper, Project project, String integrationName) {
+        String projectName = project.name();
 
         // Track trace IDs that came from opik.trace_id attribute overrides.
         // These spans connect to existing OPIK traces, so we must not create new traces for them.
@@ -400,6 +406,20 @@ class OpenTelemetryServiceImpl implements OpenTelemetryService {
                         .build())
                 .toList();
         var opikSpans = links.link(convertedSpans);
+
+        // The opik.thread_tags of each span, by Opik span id. Only the root span of a new trace with a thread id
+        // tags that thread, as only it sets the trace's thread id.
+        Map<UUID, Set<String>> threadTagsBySpanId = new HashMap<>();
+        for (int i = 0; i < otelSpans.size(); i++) {
+            var threadTags = OpenTelemetryMapper.extractThreadTags(otelSpans.get(i).span());
+            if (!threadTags.isEmpty()) {
+                threadTagsBySpanId.merge(convertedSpans.get(i).id(), threadTags, (first, duplicate) -> {
+                    var merged = new LinkedHashSet<>(first);
+                    merged.addAll(duplicate);
+                    return merged;
+                });
+            }
+        }
 
         // Some integrations (e.g. PydanticAI/Logfire) put cumulative usage tokens on parent/agent spans
         // that already represent the sum of all child LLM call spans. Including both the parent and children
@@ -432,13 +452,28 @@ class OpenTelemetryServiceImpl implements OpenTelemetryService {
                 .filter(span -> !overriddenTraceIds.contains(span.traceId()))
                 .filter(span -> seenTraceIds.add(span.traceId()))
                 .toList();
+        var taggingRootSpanIds = rootSpansByTraceId.stream()
+                .filter(rootSpan -> threadTagsBySpanId.containsKey(rootSpan.id()))
+                .filter(rootSpan -> StringUtils.isNotBlank(threadIdOf(rootSpan.metadata())))
+                .map(rootSpan -> rootSpan.id())
+                .collect(Collectors.toSet());
+        Map<String, Set<String>> threadTagsByThreadId = new HashMap<>();
+        rootSpansByTraceId.stream()
+                .filter(rootSpan -> taggingRootSpanIds.contains(rootSpan.id()))
+                .forEach(rootSpan -> threadTagsByThreadId
+                        .computeIfAbsent(threadIdOf(rootSpan.metadata()), _ -> new LinkedHashSet<>())
+                        .addAll(threadTagsBySpanId.get(rootSpan.id())));
+        if (taggingRootSpanIds.size() < threadTagsBySpanId.size()) {
+            var ignoredSpanIds = threadTagsBySpanId.keySet().stream()
+                    .filter(spanId -> !taggingRootSpanIds.contains(spanId))
+                    .collect(Collectors.toSet());
+            log.warn("Ignored thread tags of spans that are not the root span of a new trace with a thread id, "
+                    + "attribute '{}', projectName '{}', spans '{}'",
+                    GeneralMappingRules.OPIK_THREAD_TAGS_ATTR, projectName, ignoredSpanIds);
+        }
         return Flux.fromStream(rootSpansByTraceId.stream())
                 .flatMap(rootSpan -> {
-                    // Extract thread_id from root span metadata if present
-                    String threadId = null;
-                    if (rootSpan.metadata() != null && rootSpan.metadata().has("thread_id")) {
-                        threadId = rootSpan.metadata().get("thread_id").asText();
-                    }
+                    String threadId = threadIdOf(rootSpan.metadata());
 
                     var traceBuilder = Trace.builder()
                             .id(rootSpan.traceId())
@@ -478,7 +513,45 @@ class OpenTelemetryServiceImpl implements OpenTelemetryService {
                             dedupedSpans.size());
 
                     return spanService.create(spanBatch);
-                }));
+                }))
+                .flatMap(storedSpans -> addThreadTags(project, threadTagsByThreadId).thenReturn(storedSpans));
+    }
+
+    /**
+     * Adds the thread tags that the root spans of the new traces set. The spans and traces are stored by then, so a
+     * failure here is logged and doesn't fail the export: failing it would make the exporter send again a batch that
+     * is already stored, or drop it, for tags only.
+     */
+    private Mono<Void> addThreadTags(Project project, Map<String, Set<String>> threadTagsByThreadId) {
+        if (threadTagsByThreadId.isEmpty()) {
+            return Mono.empty();
+        }
+        Map<String, Set<String>> tagsByThreadId = new HashMap<>();
+        threadTagsByThreadId.forEach((threadId, tags) -> {
+            if (tags.size() > TagOperations.MAX_TAGS_PER_ITEM) {
+                log.warn("Ignored thread tags over the limit of tags per thread, limit '{}', projectName '{}', "
+                        + "threadId '{}', tags '{}'", TagOperations.MAX_TAGS_PER_ITEM, project.name(), threadId,
+                        tags.stream().skip(TagOperations.MAX_TAGS_PER_ITEM).toList());
+            }
+            tagsByThreadId.put(threadId, tags.stream()
+                    .limit(TagOperations.MAX_TAGS_PER_ITEM)
+                    .collect(Collectors.toCollection(LinkedHashSet::new)));
+        });
+        return traceThreadService.addTags(project.id(), tagsByThreadId)
+                .onErrorResume(error -> {
+                    log.warn("Failed to add thread tags, attribute '{}', projectName '{}', threadIds '{}'",
+                            GeneralMappingRules.OPIK_THREAD_TAGS_ATTR, project.name(), tagsByThreadId.keySet(),
+                            error);
+                    return Mono.empty();
+                });
+    }
+
+    /** The thread id the mapper stored in a span's metadata, or null when it has none. */
+    private static String threadIdOf(JsonNode metadata) {
+        if (metadata != null && metadata.has("thread_id")) {
+            return metadata.get("thread_id").asText();
+        }
+        return null;
     }
 
     private Mono<Map<String, UUID>> otelToOpikTraceIdMapper(Map<ByteString, Long> otelTraceIds, UUID projectId,
