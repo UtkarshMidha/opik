@@ -407,18 +407,26 @@ class OpenTelemetryServiceImpl implements OpenTelemetryService {
                 .toList();
         var opikSpans = links.link(convertedSpans);
 
-        // The opik.thread_tags of each span, by Opik span id. Only the root span of a new trace with a thread id
-        // tags that thread, as only it sets the trace's thread id.
+        // The opik.thread_tags of each span without a parent, by Opik span id. Only the root span of a new trace
+        // with a thread id tags that thread, as only it sets the trace's thread id. The tags of a span with a parent
+        // are never keyed, so a child that shares an Opik id with a root can't tag the root's thread.
         Map<UUID, Set<String>> threadTagsBySpanId = new HashMap<>();
+        Set<UUID> ignoredThreadTagSpanIds = new HashSet<>();
         for (int i = 0; i < otelSpans.size(); i++) {
             var threadTags = OpenTelemetryMapper.extractThreadTags(otelSpans.get(i).span());
-            if (!threadTags.isEmpty()) {
-                threadTagsBySpanId.merge(convertedSpans.get(i).id(), threadTags, (first, duplicate) -> {
-                    var merged = new LinkedHashSet<>(first);
-                    merged.addAll(duplicate);
-                    return merged;
-                });
+            if (threadTags.isEmpty()) {
+                continue;
             }
+            var span = opikSpans.get(i);
+            if (span.parentSpanId() != null) {
+                ignoredThreadTagSpanIds.add(span.id());
+                continue;
+            }
+            threadTagsBySpanId.merge(span.id(), threadTags, (first, duplicate) -> {
+                var merged = new LinkedHashSet<>(first);
+                merged.addAll(duplicate);
+                return merged;
+            });
         }
 
         // Some integrations (e.g. PydanticAI/Logfire) put cumulative usage tokens on parent/agent spans
@@ -463,13 +471,13 @@ class OpenTelemetryServiceImpl implements OpenTelemetryService {
                 .forEach(rootSpan -> threadTagsByThreadId
                         .computeIfAbsent(threadIdOf(rootSpan.metadata()), _ -> new LinkedHashSet<>())
                         .addAll(threadTagsBySpanId.get(rootSpan.id())));
-        if (taggingRootSpanIds.size() < threadTagsBySpanId.size()) {
-            var ignoredSpanIds = threadTagsBySpanId.keySet().stream()
-                    .filter(spanId -> !taggingRootSpanIds.contains(spanId))
-                    .collect(Collectors.toSet());
+        threadTagsBySpanId.keySet().stream()
+                .filter(spanId -> !taggingRootSpanIds.contains(spanId))
+                .forEach(ignoredThreadTagSpanIds::add);
+        if (!ignoredThreadTagSpanIds.isEmpty()) {
             log.warn("Ignored thread tags of spans that are not the root span of a new trace with a thread id, "
                     + "attribute '{}', projectName '{}', spans '{}'",
-                    GeneralMappingRules.OPIK_THREAD_TAGS_ATTR, projectName, ignoredSpanIds);
+                    GeneralMappingRules.OPIK_THREAD_TAGS_ATTR, projectName, ignoredThreadTagSpanIds);
         }
         return Flux.fromStream(rootSpansByTraceId.stream())
                 .flatMap(rootSpan -> {
@@ -518,30 +526,21 @@ class OpenTelemetryServiceImpl implements OpenTelemetryService {
     }
 
     /**
-     * Adds the thread tags that the root spans of the new traces set. The spans and traces are stored by then, so a
-     * failure here is logged and doesn't fail the export: failing it would make the exporter send again a batch that
-     * is already stored, or drop it, for tags only.
+     * Adds the thread tags that the root spans of the new traces set. A thread whose tags would pass the limit gets
+     * none of them: that is the client's data, so it is logged and the export still succeeds. Any other failure fails
+     * the export, so the exporter sends the batch again: storing it again keeps the same Opik ids, and adding tags
+     * a thread already has changes nothing.
      */
     private Mono<Void> addThreadTags(Project project, Map<String, Set<String>> threadTagsByThreadId) {
         if (threadTagsByThreadId.isEmpty()) {
             return Mono.empty();
         }
-        Map<String, Set<String>> tagsByThreadId = new HashMap<>();
-        threadTagsByThreadId.forEach((threadId, tags) -> {
-            if (tags.size() > TagOperations.MAX_TAGS_PER_ITEM) {
-                log.warn("Ignored thread tags over the limit of tags per thread, limit '{}', projectName '{}', "
-                        + "threadId '{}', tags '{}'", TagOperations.MAX_TAGS_PER_ITEM, project.name(), threadId,
-                        tags.stream().skip(TagOperations.MAX_TAGS_PER_ITEM).toList());
-            }
-            tagsByThreadId.put(threadId, tags.stream()
-                    .limit(TagOperations.MAX_TAGS_PER_ITEM)
-                    .collect(Collectors.toCollection(LinkedHashSet::new)));
-        });
-        return traceThreadService.addTags(project.id(), tagsByThreadId)
-                .onErrorResume(error -> {
-                    log.warn("Failed to add thread tags, attribute '{}', projectName '{}', threadIds '{}'",
-                            GeneralMappingRules.OPIK_THREAD_TAGS_ATTR, project.name(), tagsByThreadId.keySet(),
-                            error);
+        return traceThreadService.addTags(project.id(), threadTagsByThreadId)
+                .onErrorResume(TagOperations::isTagLimitError, error -> {
+                    log.warn("Ignored thread tags over the limit of tags per thread, limit '{}', attribute '{}', "
+                            + "projectName '{}', threadIds '{}'", TagOperations.MAX_TAGS_PER_ITEM,
+                            GeneralMappingRules.OPIK_THREAD_TAGS_ATTR, project.name(),
+                            threadTagsByThreadId.keySet());
                     return Mono.empty();
                 });
     }

@@ -252,6 +252,8 @@ with tracer.start_as_current_span("chatbot_turn") as turn_span:
   removes a tag. To remove tags, use the [threads API](/reference/rest-api/traces/update-thread) or the UI.
 - A thread holds at most 50 tags, of at most 100 characters each. Opik skips longer tags. When the new tags would take
   the thread past 50 tags, Opik adds none of them, and still stores the spans.
+- When Opik fails to add the tags for any other reason, the export request fails, so the exporter sends it again.
+  Storing the same spans again changes nothing.
 
 ### Setting the environment
 

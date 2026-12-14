@@ -230,7 +230,8 @@ class TraceThreadServiceImpl implements TraceThreadService {
                                     .add(threadModelId)));
                     return Flux.fromIterable(threadModelIdsByTags.entrySet());
                 })
-                .concatMap(entry -> traceThreadDAO
+                // Every group is tried: a group over the tag limit fails after the others are stored
+                .concatMapDelayError(entry -> traceThreadDAO
                         .bulkUpdate(entry.getValue(), TraceThreadUpdate.builder().tagsToAdd(entry.getKey()).build(),
                                 true)
                         .then(postThreadsUpdated(projectId, Set.copyOf(entry.getValue())))
